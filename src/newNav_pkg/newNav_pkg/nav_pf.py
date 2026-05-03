@@ -68,21 +68,20 @@ class NavPFNode(Node):
         self.pos_subscriber = self.create_subscription(Odometry, '/robot4/odom', self.callback_pos, 10)
 
         # Subscribe to the obstacle locations
-        
         self.obs_subscriber = self.create_subscription(ObsList, '/robot4/obs', self.callback_obs, 10)
-
-        # Velocity publisher
-        self.velocity_pub = self.create_publisher(Twist, '/robot4/cmd_vel_unfiltered', 10)
-
-        # Obstcles publisher
-        self.obstacles_pub = self.create_publisher(String, '/robot4/closest_obs', 10)
-
-        # Bounds publisher
-        self.loc_pub = self.create_publisher(String, '/robot4/loc', 10)
 
         # Action server
         self.go_to_goal = ActionServer(self, RobotGoal, "/robot4/nav_goal",
                                        goal_callback=self.goal_callback,execute_callback=self.execute_callback)
+
+        # Velocity publisher
+        self.velocity_pub = self.create_publisher(Twist, '/robot4/cmd_vel_unfiltered', 10)
+
+        # Obstcles publisher (DEBUG)
+        self.obstacles_pub = self.create_publisher(String, '/robot4/closest_obs', 10)
+
+        # Bounds publisher (DEBUG)
+        self.loc_pub = self.create_publisher(String, '/robot4/loc', 10)
 
     # ====== CALLBACKS FOR POSITION AND OBSTACLES (start) ======
 
@@ -116,9 +115,10 @@ class NavPFNode(Node):
         self.x = x*math.cos(self.ang_offset) - y*math.sin(self.ang_offset) + self.x_offset
         self.y = x*math.sin(self.ang_offset) + y*math.cos(self.ang_offset) + self.y_offset
 
-        test = String()
-        test.data = "Current position x: " + str(round(self.x,2)) + " y: " + str(round(self.y,2)) + " ang: " + str(round(self.ang,4)) + "\n"
-        self.loc_pub.publish(test)
+        # DEBUG: Publish current location
+        debug_current_pos = String()
+        debug_current_pos.data = "Current position x: " + str(round(self.x,2)) + " y: " + str(round(self.y,2)) + " ang: " + str(round(self.ang,4)) + "\n"
+        self.loc_pub.publish(debug_current_pos)
 
     # Callback for obstacle locations
     def callback_obs(self,msg):
@@ -158,9 +158,10 @@ class NavPFNode(Node):
                 min_distance = distance
                 closest_obs = obstacle
         
-        test = String()
-        test.data = "closest obs: " + str(closest_obs[0]) + " y: " + str(closest_obs[1]) + "\n"
-        self.obstacles_pub.publish(test)
+        # DEBUG: Publish closest obs to goal
+        debug_closest_obs = String()
+        debug_closest_obs.data = "closest obs: " + str(closest_obs[0]) + " y: " + str(closest_obs[1]) + "\n"
+        self.obstacles_pub.publish(debug_closest_obs)
 
         if min_distance < self.robot_radius:
             self.get_logger().info("Rejected, too close to obstacle at x: " + str(closest_obs[0]) + " y: " + str(closest_obs[1]))
