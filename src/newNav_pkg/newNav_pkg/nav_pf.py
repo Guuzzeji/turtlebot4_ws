@@ -24,12 +24,16 @@ from rclpy.qos import qos_profile_sensor_data
 
 import math
 import random
+import threading
 
 class NavPFNode(Node):
     def __init__(self):
         super().__init__('nav_pf')
         
         self.PI = 3.14159265358979323846
+
+        # Thread lock
+        self.lock = threading.Lock()
 
         # Current robot position
         self.x = 0
@@ -96,35 +100,36 @@ class NavPFNode(Node):
         """
         Getting and setting the robot's current position and orientation based on odometry data.
         """
-        x = msg.pose.pose.position.x
-        y = msg.pose.pose.position.y
-        quaternion = msg.pose.pose.orientation
+        with self.lock:  # Ensure thread safety when updating position data
+            x = msg.pose.pose.position.x
+            y = msg.pose.pose.position.y
+            quaternion = msg.pose.pose.orientation
 
-         # Angle converted from quaternion to euler
-        (_,_,ang) = euler_from_quaternion([quaternion.x, quaternion.y, quaternion.z, quaternion.w])   
-        
-        if self.got_offset is False:
-            # Point where node starts is 0, 0, rotation 0
-            self.x_offset = -x
-            self.y_offset = -y
-            self.ang_offset = -ang
-            self.got_offset = True
+            # Angle converted from quaternion to euler
+            (_,_,ang) = euler_from_quaternion([quaternion.x, quaternion.y, quaternion.z, quaternion.w])   
+            
+            if self.got_offset is False:
+                # Point where node starts is 0, 0, rotation 0
+                self.x_offset = -x
+                self.y_offset = -y
+                self.ang_offset = -ang
+                self.got_offset = True
 
-        ang += self.ang_offset
-        
-        if ang < -self.PI:
-            self.ang = ang + (2*self.PI)
-        else:
-            self.ang = ang
+            ang += self.ang_offset
+            
+            if ang < -self.PI:
+                self.ang = ang + (2*self.PI)
+            else:
+                self.ang = ang
 
-        # Transform
-        self.x = x*math.cos(self.ang_offset) - y*math.sin(self.ang_offset) + self.x_offset
-        self.y = x*math.sin(self.ang_offset) + y*math.cos(self.ang_offset) + self.y_offset
+            # Transform
+            self.x = x*math.cos(self.ang_offset) - y*math.sin(self.ang_offset) + self.x_offset
+            self.y = x*math.sin(self.ang_offset) + y*math.cos(self.ang_offset) + self.y_offset
 
-        # DEBUG: Publish current location
-        debug_current_pos = String()
-        debug_current_pos.data = "Current position x: " + str(round(self.x,2)) + " y: " + str(round(self.y,2)) + " ang: " + str(round(self.ang,4)) + "\n"
-        self.loc_pub.publish(debug_current_pos)
+            # DEBUG: Publish current location
+            debug_current_pos = String()
+            debug_current_pos.data = "Current position x: " + str(round(self.x,2)) + " y: " + str(round(self.y,2)) + " ang: " + str(round(self.ang,4)) + "\n"
+            self.loc_pub.publish(debug_current_pos)
 
     # Callback for obstacle locations
     def callback_obs(self,msg):
@@ -238,7 +243,12 @@ class NavPFNode(Node):
 
         # --- Phase 1: Navigate to Goal Position ---
         while rclpy.ok():
-            robot_pos = [self.x, self.y]
+            with self.lock:  # Ensure thread safety when accessing position data
+                current_x = self.x
+                current_y = self.y
+                current_ang = self.ang
+
+            robot_pos = [current_x, current_y]
             err_pos = math.dist(self.goal, robot_pos)
 
             # Check success condition
@@ -279,7 +289,7 @@ class NavPFNode(Node):
                 desired_angle = math.atan2(force[1], force[0])
                 
                 # Calculate angular error and wrap to shortest path [-pi, pi]
-                err_ang = desired_angle - self.ang
+                err_ang = desired_angle - current_ang
                 err_ang = math.atan2(math.sin(err_ang), math.cos(err_ang))
                 
                 # Proportional Control Gain (tune these)
@@ -298,9 +308,9 @@ class NavPFNode(Node):
             self.velocity_pub.publish(vel)
 
             # Publish feedback
-            feedback.current_x = float(round(self.x, 2))
-            feedback.current_y = float(round(self.y, 2))
-            feedback.current_theta = float(round(self.ang, 2))
+            feedback.current_x = float(round(current_x, 2))
+            feedback.current_y = float(round(current_y, 2))
+            feedback.current_theta = float(round(current_ang, 2))
             feedback.distance_from_goal = float(round(err_pos, 2))
             goal_handle.publish_feedback(feedback)
 
@@ -311,7 +321,7 @@ class NavPFNode(Node):
         self.get_logger().info("Position reached. Aligning to final theta...")
         
         while rclpy.ok():
-            err_ang = goal_theta - self.ang
+            err_ang = goal_theta - current_ang
             err_ang = math.atan2(math.sin(err_ang), math.cos(err_ang)) # Wrap angle
 
             if abs(err_ang) <= self.ang_threshold:
