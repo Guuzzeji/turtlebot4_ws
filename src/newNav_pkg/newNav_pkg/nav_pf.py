@@ -69,25 +69,32 @@ class NavPFNode(Node):
 
         # Subscribe to the obstacle locations
         
-        self.obs_subscriber = self.create_subscription(ObsList, '/obs', self.callback_obs, 10)
+        self.obs_subscriber = self.create_subscription(ObsList, '/robot4/obs', self.callback_obs, 10)
 
         # Velocity publisher
         self.velocity_pub = self.create_publisher(Twist, '/robot4/cmd_vel_unfiltered', 10)
 
         # Obstcles publisher
-        self.obstacles_pub = self.create_publisher(String, '/closest_obs', 10)
+        self.obstacles_pub = self.create_publisher(String, '/robot4/closest_obs', 10)
 
         # Bounds publisher
-        self.loc_pub = self.create_publisher(String, 'loc', 10)
+        self.loc_pub = self.create_publisher(String, '/robot4/loc', 10)
 
-        # ACtion server
-        self.go_to_goal = ActionServer(self, RobotGoal,"nav_goal",goal_callback=self.goal_callback,execute_callback=self.execute_callback)
+        # Action server
+        self.go_to_goal = ActionServer(self, RobotGoal, "/robot4/nav_goal",
+                                       goal_callback=self.goal_callback,execute_callback=self.execute_callback)
+
+    # ====== CALLBACKS FOR POSITION AND OBSTACLES (start) ======
 
     # Callback for pos sub
     def callback_pos(self, msg):
+        """
+        Getting and setting the robot's current position and orientation based on odometry data.
+        """
         x = msg.pose.pose.position.x
         y = msg.pose.pose.position.y
         quaternion = msg.pose.pose.orientation
+
          # Angle converted from quaternion to euler
         (_,_,ang) = euler_from_quaternion([quaternion.x, quaternion.y, quaternion.z, quaternion.w])   
         
@@ -115,6 +122,9 @@ class NavPFNode(Node):
 
     # Callback for obstacle locations
     def callback_obs(self,msg):
+        """
+        Getting and setting the obstacle locations relative to the robot and world frame, as well as their distances from the robot.
+        """
         self.obs_space_rob_frame = []
         self.obs_space_world_frame = []
         self.obs_dist = list(msg.d_list)
@@ -131,7 +141,11 @@ class NavPFNode(Node):
             
             i+=1
 
+    # ====== CALLBACKS FOR POSITION AND OBSTACLES (end) ======
     
+
+    # ====== CALLBACKS FOR GOAL/ACTION SERVER (start) ======
+
     # Goal callback
     def goal_callback(self, goal_request):
         goal = [goal_request.goal_x,goal_request.goal_y]
@@ -347,6 +361,8 @@ class NavPFNode(Node):
         # Return result
         return result
     
+
+        # ====== CALLBACKS FOR GOAL/ACTION SERVER (end) ======
 
 
 def main(args=None): 
