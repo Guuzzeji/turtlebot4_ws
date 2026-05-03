@@ -23,7 +23,7 @@ from rclpy.node import Node
 from rclpy.qos import qos_profile_sensor_data
 
 import math
-import os
+import random
 
 class NavPFNode(Node):
     def __init__(self):
@@ -63,6 +63,12 @@ class NavPFNode(Node):
 
         # Store distances from obstacles to robot
         self.obs_dist = []
+
+        # Goal storage
+        self.goal = [0,0]
+
+        # Enable local minimum escape behavior (random walk)
+        self.local_min_check = False
 
         # Subscribe to the odometry (robot location?)
         self.pos_subscriber = self.create_subscription(Odometry, '/robot4/odom', self.callback_pos, 10)
@@ -163,203 +169,169 @@ class NavPFNode(Node):
         debug_closest_obs.data = "closest obs: " + str(closest_obs[0]) + " y: " + str(closest_obs[1]) + "\n"
         self.obstacles_pub.publish(debug_closest_obs)
 
+        # NOTE: What happen to self.robot_radius * 2?
         if min_distance < self.robot_radius:
             self.get_logger().info("Rejected, too close to obstacle at x: " + str(closest_obs[0]) + " y: " + str(closest_obs[1]))
             return GoalResponse.REJECT
         
         self.get_logger().info("Accepted goal!")
         return GoalResponse.ACCEPT
-
-    def get_att_f(self, d_goal, goal_x, goal_y):
-        k_att = 1.0
-        att_mag = 0.5 * k_att * d_goal
-        att_ang = math.atan2(goal_y - self.y, goal_x - self.x)
-        f_att_x = att_mag * math.cos(att_ang)
-        f_att_y = att_mag * math.sin(att_ang)
-
-        return f_att_x, f_att_y
-
-    def get_rep_f(self):
-        k_rep = 0.8
-        numObs = len(self.obs_space_world_frame)
-        f_rep_x = 0
-        f_rep_y = 0
-        for n in range(numObs):
-            d_obs = self.obs_dist[n]
-            [x_obs, y_obs] = self.obs_space_world_frame[n]
-           
-
-            if d_obs < self.obs_threshold:
-                rep_mag = 0.5 * k_rep * ((1/d_obs) - (1/self.obs_threshold))**2
-                rep_ang = math.atan2(self.y - y_obs, self.x - x_obs)
-
-                f_rep_x += rep_mag * math.cos(rep_ang)
-                f_rep_y += rep_mag * math.sin(rep_ang)
-
-        return f_rep_x, f_rep_y
-
-    def pid_to_point(self, goal_x, goal_y):
-        # For PID
-        err_pos_prev = 0
-        err_ang_prev = 0
-        err_pos_sum = 0
-        err_ang_sum = 0
-        vel_ang_prev = 0.1
-
-        kpl = 0.4
-        kdl = 0.2
-        kil = 0
-
-        kpa = 0.1
-        kda = 0.02
-        kia = 0.0
-
-        # Calc new errs
-        err_pos = math.dist([goal_x,goal_y],[self.x,self.y])
-
-        i = 0
-
-        while abs(err_pos) > self.pos_threshold:
-            self.get_logger().info("goal: " + str(goal_x) + ", " + str(goal_y) + "| err: " + str(err_pos))
-            
-            if i > self.max_iteration:
-                break
-
-            # New velocity msg
-            vel = Twist()
-            
-            vel_lin = 0.0
-            vel_ang = 0.0
-            
-            # Calc desired angle
-            desired_angle = math.atan2(goal_y - self.y, goal_x - self.x)
-        
-            # Calc ang error
-            err_ang =  desired_angle - self.ang
-
-            err_ang_sum += err_ang     
-            err_pos_sum += err_pos
-
-            # If not close enough to desired angle
-            if abs(err_ang) > self.ang_threshold:
-                # If at the -pi to pi boundary just keep prior vel until past that point
-                if abs(err_ang) > self.PI:
-                    vel_ang = vel_ang_prev
-                else:
-                    vel_ang = kpa*err_ang + kda*(err_ang - err_ang_prev) + kia*err_ang_sum
-            else:
-                vel_lin = kpl*err_pos + kdl*(err_pos - err_pos_prev) + kil*err_pos_sum
-
-            vel.linear.x = vel_lin
-            vel.angular.z = vel_ang
-  
-            # Publish velocity
-            self.velocity_pub.publish(vel)
-
-            # Replace prev err
-            err_pos_prev = err_pos
-            err_ang_prev = err_ang
-            vel_ang_prev = vel_ang
-
-            # Calc new errs
-            err_pos = math.dist([goal_x,goal_y],[self.x,self.y])
-            i += 1
-
     
+    # == Potential fields functions ==
+
+    def euclidean_distance(self, p1, p2):
+        # Compute the Euclidean distance between two points
+        return math.sqrt((p1[0] - p2[0])**2 + (p1[1] - p2[1])**2)
+
+    def attractive_force(self, robot_pos):
+        # Compute the attractive force towards the goal
+        return {
+            "mag": 0.5 * self.k_att * self.euclidean_distance(robot_pos, self.goal),
+            "ang": math.atan2(self.goal[1] - robot_pos[1], self.goal[0] - robot_pos[0])
+        }
+    
+    def repulsive_force(self, robot_pos, obstacle_pos):
+        # Compute the repulsive force due to an obstacle
+        dist = self.euclidean_distance(robot_pos, obstacle_pos)
+
+        # If the robot is within threshold obstacle, apply repulsive force
+        # Otherwise, 0
+        if 0 < dist <= self.d_threshold:
+            mag = self.k_rep * (1.0/dist - 1.0/self.d_threshold) * (1.0/dist**2)
+            # Angle points AWAY from the obstacle
+            angle = math.atan2(robot_pos[1] - obstacle_pos[1], robot_pos[0] - obstacle_pos[0])
+            return {"mag": mag, "ang": angle}
+        
+        return {"mag": 0, "ang": 0}
+    
+    def compute_total_force(self, robot_pos):
+        # Compute the total force acting on the robot from all potential fields.
+        force = [0.0, 0.0]
+
+        # Add the attractive force towards the goal
+        attr = self.attractive_force(robot_pos)
+        force[0] += attr["mag"] * math.cos(attr["ang"])
+        force[1] += attr["mag"] * math.sin(attr["ang"])
+
+        # Add the repulsive forces due to all obstacles
+        for obs in self.obs_space_world_frame:
+            rep = self.repulsive_force(robot_pos, obs)
+            force[0] += rep["mag"] * math.cos(rep["ang"])
+            force[1] += rep["mag"] * math.sin(rep["ang"])
+
+        return force
+
     def execute_callback(self, goal_handle):
-        # Make goal relative to robot current pose
-        goal_x = goal_handle.request.goal_x 
-        goal_y = goal_handle.request.goal_y 
+        self.get_logger().info("Executing potential field navigation...")
+        
+        # Store final goal for the potential field functions to access
+        self.goal = [goal_handle.request.goal_x, goal_handle.request.goal_y]
         goal_theta = goal_handle.request.goal_theta
 
         result = RobotGoal.Result()
         feedback = RobotGoal.Feedback()
-       
-        # Get initial distance
-        err_pos = math.dist([goal_x,goal_y],[self.x,self.y])
-        
+
+        # Set a loop rate to prevent network flooding (e.g., 10 Hz)
+        # https://docs.ros.org/en/jazzy/How-To-Guides/Migrating-from-ROS1/Migrating-Python-Package-Example.html
+        rate = self.create_rate(10) # need to modify this be at the same rate position data is coming in for best results, but 10 is a good starting point
         iteration = 0
 
-        # timestep for pf
-        timestep = 1.0
+        # --- Phase 1: Navigate to Goal Position ---
+        while rclpy.ok():
+            robot_pos = [self.x, self.y]
+            err_pos = math.dist(self.goal, robot_pos)
 
-        # While not close enough
-        while err_pos > self.pos_threshold:
+            # Check success condition
+            if err_pos <= self.pos_threshold:
+                break
 
+            # Check timeout condition
             if iteration > self.max_iteration:
-                # Set result success to true
                 result.success = False
-                self.get_logger().info("Timed out")
-                # Set status to succeed
-                goal_handle.succeed()
-                # Return result
+                self.get_logger().info("Navigation timed out")
+                goal_handle.abort()
                 return result
-            
-            # Potential fields
-            fax, fay = self.get_att_f(err_pos, goal_x, goal_y)
-            frx, fry = self.get_rep_f()
 
-            fx = fax + frx
-            fy = fay + fry
+            # 1. Get the total force vector (Fx, Fy)
+            force = self.compute_total_force(robot_pos)
+            mag = math.sqrt(force[0]**2 + force[1]**2)
 
-            mag = math.sqrt(fx**2 + fy**2)
+            # ====================================================
+            # LOCAL MINIMUM ESCAPE: Random Walk / Perturbation
+            # ====================================================
+            # If the forces cancel out (near zero) but we aren't at the goal
+            if mag < 0.05 and err_pos > self.pos_threshold and self.local_min_check:
+                self.get_logger().warn("Stuck in local minimum! Applying random walk...")
+                
+                # Inject a random force vector (-1.0 to 1.0) to break the equilibrium
+                force[0] += random.uniform(-1.0, 1.0)
+                force[1] += random.uniform(-1.0, 1.0)
+                
+                # Recalculate magnitude with the new random noise included
+                mag = math.sqrt(force[0]**2 + force[1]**2)
+            # ====================================================
 
-            fx /= mag
-            fy /= mag
-
-            dx = timestep * fx
-            dy = timestep * fy
-
-            gx = self.x + dx
-            gy = self.y + dy
-
-            self.pid_to_point(gx,gy)
-
-            # Publish feedback
-            feedback.current_x = float(round(self.x,2))
-            feedback.current_y = float(round(self.y,2))
-            feedback.current_theta = float(round(self.ang,2))
-            feedback.distance_from_goal = float(round(err_pos,2))
-            goal_handle.publish_feedback(feedback)
-            
-            err_pos = math.dist([goal_x,goal_y],[self.x,self.y])
-            iteration += 1
-
-        # Calc dif between current angle and goal angle
-        err_ang = goal_theta - self.ang
-
-        # While not close enough
-        while abs(err_ang) > self.ang_threshold:
             vel = Twist()
-            vel.linear.x = 0.0
-            # Rotate
-            vel.angular.z = kpa*err_ang + kda*(err_ang - err_ang_prev) + kia*err_ang_sum
-            # Publish 
+            
+            # 2. Convert Force Vector to Robot Velocities
+            if mag > 0:
+                # Determine the desired heading angle from the force vector
+                desired_angle = math.atan2(force[1], force[0])
+                
+                # Calculate angular error and wrap to shortest path [-pi, pi]
+                err_ang = desired_angle - self.ang
+                err_ang = math.atan2(math.sin(err_ang), math.cos(err_ang))
+                
+                # Proportional Control Gain (tune these)
+                k_ang = 0.8  
+                k_lin = 0.3  
+
+                # Set angular velocity to turn toward the force vector
+                vel.angular.z = k_ang * err_ang
+                
+                # Set linear velocity based on force magnitude. 
+                # Multiplying by cos(err_ang) ensures the robot slows down on sharp turns 
+                # and doesn't move backward if the force is completely behind it.
+                vel.linear.x = k_lin * mag * max(0.0, math.cos(err_ang))
+            
+            # Publish commands
             self.velocity_pub.publish(vel)
 
-            # Calc dif between current angle and goal angle
-            err_ang = goal_theta - self.ang
-
             # Publish feedback
-            feedback.current_x = float(round(self.x,2))
-            feedback.current_y = float(round(self.y,2))
-            feedback.current_theta = float(round(self.ang,2))
-            feedback.distance_from_goal= float(round(err_pos,2))
+            feedback.current_x = float(round(self.x, 2))
+            feedback.current_y = float(round(self.y, 2))
+            feedback.current_theta = float(round(self.ang, 2))
+            feedback.distance_from_goal = float(round(err_pos, 2))
             goal_handle.publish_feedback(feedback)
 
-        # Stop moving
+            iteration += 1
+            rate.sleep() # Wait until the next 10Hz cycle
+
+        # --- Phase 2: Final Rotation to Goal Theta ---
+        self.get_logger().info("Position reached. Aligning to final theta...")
+        
+        while rclpy.ok():
+            err_ang = goal_theta - self.ang
+            err_ang = math.atan2(math.sin(err_ang), math.cos(err_ang)) # Wrap angle
+
+            if abs(err_ang) <= self.ang_threshold:
+                break
+
+            vel = Twist()
+            vel.linear.x = 0.0
+            vel.angular.z = 0.5 * err_ang # Proportional rotation
+            self.velocity_pub.publish(vel)
+            
+            rate.sleep()
+
+        # --- Stop and Succeed ---
         vel = Twist()
-        vel.linear.x = 0.0
-        vel.angular.z = 0.0
-        # Publish
         self.velocity_pub.publish(vel)
 
-        # Set result success to true
         result.success = True
-        self.get_logger().info("Arrived")
-        # Set status to succeed
+        self.get_logger().info("Arrived securely.")
         goal_handle.succeed()
-        # Return result
+        
         return result
     
 
